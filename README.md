@@ -385,14 +385,24 @@ Images pushed from CI are signed with [cosign](https://github.com/sigstore/cosig
 (keyless, GitHub OIDC) and carry a signed CycloneDX SBOM attestation:
 
 ```bash
-IMG=ghcr.io/jvzantvoort/jdc-execution-engine:1.6.0
-ID='https://github.com/jvzantvoort/jdc-execution-engine/.github/workflows/build.yml@refs/tags/v1.6.0'
+TAG=v1.6.0
+REPO=https://github.com/jvzantvoort/jdc-execution-engine
+IMG=ghcr.io/jvzantvoort/jdc-execution-engine:${TAG#v}
+ID="$REPO/.github/workflows/build.yml@refs/tags/$TAG"
 ISSUER=https://token.actions.githubusercontent.com
+# The commit the release tag points to (for an annotated tag: the commit, not the tag object)
+SHA=$(git ls-remote "$REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -1 | cut -f1)
 
-cosign verify --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" "$IMG"
+cosign verify --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" \
+  --certificate-github-workflow-sha "$SHA" "$IMG"
 cosign verify-attestation --type cyclonedx \
-  --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" "$IMG"
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" \
+  --certificate-github-workflow-sha "$SHA" "$IMG"
 ```
+
+`--certificate-github-workflow-sha` also pins the signature to the commit the
+release tag points to, so an image signed by a run of the same workflow for
+other code doesn't pass.
 
 The SBOM is also attached to each GitHub release. `podman inspect` shows
 `org.opencontainers.image.version`, `.revision` (commit) and `.created`.
