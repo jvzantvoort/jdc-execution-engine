@@ -1,0 +1,18 @@
+---
+# A failing task: the run fails, but its trace must still be exported.
+- name: Failure test, a task that fails
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Task before the failure
+      ansible.builtin.debug:
+        msg: before the failure
+
+    - name: Failing task
+      ansible.builtin.fail:
+        msg: this task fails on purpose
+
+    - name: Task after the failure (never runs)
+      ansible.builtin.debug:
+        msg: never runs

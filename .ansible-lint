@@ -6,3 +6,6 @@ exclude_paths:
   - .ansible/
   - .github/
   - otel/
+  # fails on purpose with a fatal error after its first play (interrupt test);
+  # ansible-lint's syntax check (unskippable) sees that error too
+  - tests/fatal.yml

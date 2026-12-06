@@ -1,0 +1,19 @@
+---
+# A fatal error after the first play: ansible-playbook ends without
+# v2_playbook_on_stats, yet the trace so far must be exported.
+- name: Fatal error test, a play that runs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Task before the fatal error
+      ansible.builtin.debug:
+        msg: before the fatal error
+
+- name: Fatal error test, a play that can't start
+  hosts: "{{ jdc_undefined_hosts_var }}"
+  gather_facts: false
+  tasks:
+    - name: Task that never runs
+      ansible.builtin.debug:
+        msg: never runs

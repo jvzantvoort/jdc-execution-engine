@@ -3,6 +3,7 @@
 # check they arrive, with the run attached to a parent trace via TRACEPARENT
 # and, through ansible-runner, via the traceparent extra var. With streaming on,
 # a hung job's finished tasks must reach the Collector while it still runs.
+# A job stopped with SIGTERM (podman stop) exports its trace so far, streaming or not.
 # Usage: tests/e2e.sh <image> <collector-image>    (ENGINE=podman|docker)
 set -eu
 IMAGE=$1
@@ -12,10 +13,11 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 NET=jdc-e2e
 COL=jdc-e2e-collector
 HANG=jdc-e2e-hang
+STOP=jdc-e2e-stop
 LOG="$DIR/../build/e2e.log"
 
 cleanup() {
-    $ENGINE rm -f $COL $HANG >/dev/null 2>&1 || true
+    $ENGINE rm -f $COL $HANG $STOP >/dev/null 2>&1 || true
     $ENGINE network rm $NET >/dev/null 2>&1 || true
 }
 cleanup
@@ -80,6 +82,20 @@ done
 [ "$($ENGINE inspect -f '{{.State.Running}}' $HANG)" = true ] || { $ENGINE logs $HANG; echo "hung job ended early"; fail=1; }
 $ENGINE kill -s KILL $HANG >/dev/null
 
+# Stopped job, no streaming: SIGTERM (podman stop) still exports the trace so far
+STOP_TRACE=ae3f5a7b9c1d2e4f6a8b0c1d3e5f7a9b
+echo "== grpc, no streaming, job hangs (trace $STOP_TRACE), stopped with SIGTERM"
+$ENGINE run -d --name $STOP --network $NET -v "$DIR:/runner/project:ro,Z" \
+    -e OTEL_EXPORTER_OTLP_ENDPOINT="http://$COL:4317" \
+    -e TRACEPARENT="00-$STOP_TRACE-00f067aa0ba902b7-01" \
+    "$IMAGE" ansible-playbook /runner/project/stream.yml >/dev/null
+i=0
+until $ENGINE logs $STOP 2>&1 | grep -q "TASK \[Hang\]"; do
+    i=$((i + 1)); [ $i -le 30 ] || { $ENGINE logs $STOP; echo "stopped job: hang not reached"; fail=1; break; }
+    sleep 1
+done
+$ENGINE stop -t 20 $STOP >/dev/null
+
 sleep 2   # let the collector's batch processor flush
 
 mkdir -p "$(dirname "$LOG")"
@@ -103,8 +119,12 @@ streamed=$(grep -c "Trace ID *: $STREAM_TRACE" "$LOG" || true)
 echo "streaming: $streamed spans (without streaming: $plain)"
 [ "$streamed" -eq "$plain" ] || { echo "streaming exported a different number of spans"; fail=1; }
 grep -q "Name *: Quick task before the hang\$" "$LOG" || { echo "hung job: finished task's span missing"; fail=1; }
+stopped=$(grep -c "Trace ID *: $STOP_TRACE" "$LOG" || true)
+echo "stopped job: $stopped spans"
+[ "$stopped" -eq 3 ] || { echo "stopped job: expected 3 spans (root, finished task, interrupted task)"; fail=1; }
+grep -q "Status message *: interrupted by SIGTERM$" "$LOG" || { echo "stopped job: root span not marked interrupted"; fail=1; }
 
 if [ $fail -ne 0 ]; then
     echo "FAIL: see $LOG"; exit 1
 fi
-echo "OK: traces exported over gRPC and HTTP, attached to TRACEPARENT and the traceparent extra var, tagged with the AWX job; streamed spans survive a killed job"
+echo "OK: traces exported over gRPC and HTTP, attached to TRACEPARENT and the traceparent extra var, tagged with the AWX job; streamed spans survive a killed job; a stopped job exports its trace so far"
