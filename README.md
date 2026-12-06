@@ -76,7 +76,8 @@ run is traced twice.
 | `ANSIBLE_OPENTELEMETRY_HIDE_TASK_ARGUMENTS` | `true` | Keep task arguments out of spans |
 | `ANSIBLE_OPENTELEMETRY_DISABLE_LOGS` | `true` | Keep task results (incl. facts) out of spans |
 | `ANSIBLE_OPENTELEMETRY_STORE_SPANS_IN_FILE` | – | Write spans to a JSON file instead of exporting (also turns tracing on) |
-| `ANSIBLE_OPENTELEMETRY_STREAM_SPANS` | `false` | Export each task's span as soon as it finishes, so hung or killed jobs still leave spans (see [Streaming](#streaming-task-spans)) |
+| `ANSIBLE_OPENTELEMETRY_STREAM_SPANS` | `auto` | Export each task's span as soon as it finishes, so hung or killed jobs still leave spans. `auto`: on for AWX jobs, off elsewhere; `true`/`false`: force on/off (see [Streaming](#streaming-task-spans)) |
+| `ANSIBLE_OPENTELEMETRY_INTERRUPT_EXPORT_TIMEOUT` | `5` | Seconds a run that is stopped early (SIGTERM, SIGINT, fatal error) waits to export its trace before it exits (see [When spans are exported](#when-spans-are-exported)) |
 | `JDC_TRACEPARENT` | *set by the callback* | Trace context of the playbook's root span, for tasks to pass on (see [below](#passing-the-trace-on-jdc_traceparent)); unset when tracing is off |
 
 These extra vars are read at the start of the run (with `-e`, from
@@ -242,6 +243,9 @@ ansible-navigator run site.yml --senv OTEL_EXPORTER_OTLP_ENDPOINT=http://collect
 
 ### AWX / Ansible Automation Platform
 
+For a step-by-step guide to tracing AWX jobs and workflows end to end, see
+[docs/awx-tracing.md](docs/awx-tracing.md).
+
 Add the image as an Execution Environment and set the `OTEL_*` variables via
 *Settings → Job settings → Extra Environment Variables*, or via a custom
 credential type for the auth header.
@@ -272,14 +276,55 @@ everything that belongs to one business flow, across systems and traces.
 Values you set yourself in `OTEL_RESOURCE_ATTRIBUTES` take precedence. Outside
 AWX (no `JOB_ID`/`AWX_HOST`, no `awx_*` extra vars) nothing is added.
 
+### When spans are exported
+
+The upstream `community.general.opentelemetry` callback keeps every span in
+memory and builds and exports the whole trace in `v2_playbook_on_stats`, the
+last callback of a run. `ansible-playbook` sends that callback whenever it
+gets to the end of the playbook, **also when tasks failed or hosts were
+unreachable**. A failed run exports its trace like any other: the failed
+task's span and the root span have status ERROR, with the error message.
+
+It does *not* get there when the run is stopped early. Upstream then exports
+nothing, not even the tasks that had already finished, and its exporter
+only flushes at a normal exit (SIGTERM skips that too). So
+`jdc_opentelemetry` exports the trace so far itself:
+
+| How the run ends | What reaches the collector |
+|------------------|----------------------------|
+| End of the playbook, tasks failed or not | Everything, at the end |
+| SIGTERM: `podman stop`, a Kubernetes pod being deleted, a Jenkins or Rundeck job aborted, `kill` | Everything so far, when the signal arrives |
+| SIGINT (Ctrl-C) | Everything so far, when the signal arrives |
+| Fatal error after the first play (e.g. an undefined variable in `hosts:`) | Everything so far, at exit |
+| SIGKILL, including **AWX cancel and AWX job timeouts** | With [streaming](#streaming-task-spans) (default for AWX jobs): every task that finished. Without: nothing |
+| A job that hangs until something kills it | As for the signal that kills it |
+
+A run stopped early is exported with the root span and every task that was
+still running marked ERROR, with the reason (`interrupted by SIGTERM`,
+`ansible-playbook exited before the end of the playbook`). The spans of the
+unfinished tasks end at the moment of the interruption, so you see which task
+was running when it stopped and for how long. The exit code doesn't change
+(143 for SIGTERM, 99 for SIGINT). The export waits at most
+`ANSIBLE_OPENTELEMETRY_INTERRUPT_EXPORT_TIMEOUT` seconds (5), so an
+unreachable collector can't hold up the exit. Keep it below the grace period
+before SIGKILL: 10s for `podman stop`/`docker stop`, 30s on Kubernetes. A
+second signal ends the run right away.
+
+**AWX:** when you cancel a job, or it hits its timeout, ansible-runner
+sends SIGKILL to the playbook's process group. Nothing in the process gets
+to run after that. That's why [streaming](#streaming-task-spans) is on by
+default for AWX jobs: the tasks that finished have already been exported, so
+a cancelled or timed-out job still shows how far it got. Launching with `--monitor` / `wait: true` also keeps the caller's
+span open for the job's duration, so a stall is visible from the caller's
+side either way.
+
 ### Limitations
 
-- **Spans are exported at the end of the run** unless
-  [streaming](#streaming-task-spans) is on. The upstream callback builds the
-  whole trace in `v2_playbook_on_stats`, so a job that hangs, is cancelled or
-  is killed exports no spans at all. Launching with `--monitor` /
-  `wait: true` keeps the caller's span open for the job's duration, so the
-  stall is still visible from the caller's side.
+- **SIGKILL leaves only streamed spans** (see
+  [When spans are exported](#when-spans-are-exported)). This includes AWX
+  cancel and job timeouts. You get the spans of the tasks that finished (AWX
+  streams by default), but no root span and no span for the task that was
+  running. With streaming off, such a job exports no spans at all.
 - **A workflow has no span of its own.** Each workflow node is a separate job
   and becomes a separate child of the caller's span, so nodes appear as
   siblings, not nested in a workflow span. Group them with
@@ -291,10 +336,24 @@ AWX (no `JOB_ID`/`AWX_HOST`, no `awx_*` extra vars) nothing is added.
 
 ### Streaming task spans
 
-With `ANSIBLE_OPENTELEMETRY_STREAM_SPANS=true` each task's span (per host) is
-exported as soon as the task finishes on that host, in the background, so a
-job that hangs or is killed still shows how far it got: the last span tells
-you which task finished last, and the gap after it is where the job stalled.
+With streaming, each task's span (per host) is exported as soon as the task
+finishes on that host, in the background, so a job that hangs or is killed
+still shows how far it got: the last span tells you which task finished last,
+and the gap after it is where the job stalled.
+
+`ANSIBLE_OPENTELEMETRY_STREAM_SPANS` decides when to stream:
+
+- `auto` (the default): stream in AWX jobs, recognised by the `JOB_ID` and
+  `AWX_HOST` variables AWX sets. AWX kills cancelled and timed-out jobs with
+  SIGKILL, so without streaming they would export nothing. Elsewhere a
+  stopped run still exports its trace (see
+  [When spans are exported](#when-spans-are-exported)), so `auto` doesn't
+  stream there.
+- `true` / `false` (or any other Ansible boolean): stream, or don't,
+  everywhere. To turn it off for AWX, set `false` next to the other `OTEL_*`
+  variables.
+
+Outside AWX, for example to see a hung job in real time:
 
 ```bash
 podman run --rm -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.example.com:4317 \
@@ -302,10 +361,11 @@ podman run --rm -e OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.example.com:4317
   ghcr.io/jvzantvoort/jdc-execution-engine:1.5.0 ansible-playbook site.yml
 ```
 
-For AWX, set it next to the other `OTEL_*` variables. Things to know:
+Things to know:
 
-- The playbook's **root span is still exported at the end** (a span can only
-  be exported once it has ended). Until then, and forever for a killed job,
+- The playbook's **root span is still exported at the end**, or when the run
+  is [stopped early](#when-spans-are-exported) (a span can only be exported
+  once it has ended). Until then, and forever for a job killed with SIGKILL,
   the task spans point to a parent that isn't there. They still show up in
   the right trace; trace viewers flag the missing root span. The caller's
   span (see `--monitor`) still covers the whole job.
@@ -361,12 +421,14 @@ weekly CI rebuild picks up base-image security fixes.
 
 ```bash
 make lint   # yamllint + ansible-lint (production profile)
-make test   # spans without args/results; AWX-style runs via ansible-runner (extra-var traceparent,
-            # precedence, invalid values, JDC_TRACEPARENT, workflow attributes); silent without endpoint
+make test   # spans without args/results; streaming on by default for AWX jobs only; failed, SIGTERM/SIGINT-interrupted and fatally broken runs still
+            # export their trace; AWX-style runs via ansible-runner (extra-var traceparent, precedence,
+            # invalid values, JDC_TRACEPARENT, workflow attributes); silent without endpoint
 make deps   # every Python requirement of requirements.txt and of each installed collection
             # is installed, pinned in files/constraints.txt, and `pip check` is clean
 make e2e    # real Collector: OTLP over gRPC and HTTP, TRACEPARENT and extra-var parenting, AWX attributes,
-            # streaming (same spans; a hung job's spans arrive before it is killed)
+            # streaming (same spans; a hung job's spans arrive before it is killed);
+            # a job stopped with `podman stop` exports its trace so far
 ```
 
 CI runs all of them; the build job only starts when lint passes. The e2e
@@ -391,13 +453,19 @@ CI runs all three on every build. Findings show up under the repo's
 ├── requirements.yml           # Ansible collections (exact versions)
 ├── requirements.txt           # Top-level Python packages
 ├── bindep.txt                 # System packages
+├── docs/awx-tracing.md        # Guide: OpenTelemetry for AWX jobs and workflows
 ├── files/
 │   ├── ansible.cfg            # /etc/ansible/ansible.cfg
 │   ├── constraints.txt        # Python lock file
 │   └── callback/jdc_opentelemetry.py  # auto-enabling tracing callback
 ├── tests/
 │   ├── test.yml               # Smoke-test playbook
-│   ├── stream.yml             # A job that hangs (streaming e2e test)
+│   ├── stream.yml             # A job that hangs (streaming and interrupt tests)
+│   ├── fail.yml               # A job with a failing task
+│   ├── fatal.yml              # A job that stops with a fatal error after the first play
+│   ├── interrupt.sh           # Failed, interrupted (SIGTERM/SIGINT) and fatal runs export their trace
+│   ├── stream_default.sh      # Streaming on by default for AWX jobs only
+│   ├── verify_interrupted.py  # Checks the trace of a failed or interrupted run
 │   ├── ansible.cfg            # Simulated project config
 │   ├── e2e.sh                 # End-to-end export test
 │   ├── propagation.sh         # Trace context in (extra vars) and out (JDC_TRACEPARENT)

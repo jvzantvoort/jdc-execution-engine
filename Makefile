@@ -39,7 +39,7 @@ deps: ## Python deps of requirements.txt and every collection: installed, locked
 	$(RUN_TEST) -v $(CURDIR)/requirements.txt:/tmp/requirements.txt:ro,Z \
 		$(FULL_IMAGE) python3.12 /runner/project/check_python_deps.py /etc/pip-constraints.txt /tmp/requirements.txt
 
-test: deps ## Smoke tests: spans produced, trace context propagation, silent when unconfigured
+test: deps ## Smoke tests: spans produced, interrupted runs, trace context propagation, silent when unconfigured
 	@echo "== tracing on (span file), with a project ansible.cfg that knows nothing about tracing"
 	$(RUN_TEST) -e ANSIBLE_CONFIG=/runner/project/ansible.cfg \
 		-e ANSIBLE_OPENTELEMETRY_STORE_SPANS_IN_FILE=/tmp/spans.json \
@@ -57,6 +57,10 @@ test: deps ## Smoke tests: spans produced, trace context propagation, silent whe
 	$(RUN_TEST) -e ANSIBLE_OPENTELEMETRY_STORE_SPANS_IN_FILE=/tmp/spans.json -e ANSIBLE_OPENTELEMETRY_STREAM_SPANS=true \
 		$(FULL_IMAGE) sh -c 'ansible-playbook /runner/project/test.yml > /dev/null && \
 			python3.12 /runner/project/verify_spans.py /tmp/spans.json --no-parent --outbound /tmp/jdc_traceparent'
+	@echo "== streaming defaults: on for AWX jobs, off elsewhere, explicit setting wins"
+	$(RUN_TEST) $(FULL_IMAGE) sh /runner/project/stream_default.sh
+	@echo "== failed and interrupted runs (failing task, SIGTERM, SIGINT, fatal error) still export their trace"
+	$(RUN_TEST) $(FULL_IMAGE) sh /runner/project/interrupt.sh
 	@echo "== trace context propagation via ansible-runner: extra vars in, JDC_TRACEPARENT out"
 	$(RUN_TEST) $(FULL_IMAGE) sh /runner/project/propagation.sh
 	@echo "== no endpoint configured: tracing must be off and silent"
@@ -68,7 +72,7 @@ test: deps ## Smoke tests: spans produced, trace context propagation, silent whe
 		if [ -s /tmp/jdc_traceparent ]; then echo "FAIL: JDC_TRACEPARENT set without tracing"; exit 1; fi; \
 		echo "OK: tracing silent without endpoint"'
 
-e2e: ## End-to-end: export to a real Collector over gRPC and HTTP, TRACEPARENT, extra vars, streaming
+e2e: ## End-to-end: export to a real Collector over gRPC and HTTP, TRACEPARENT, extra vars, streaming, stopped job
 	ENGINE=$(ENGINE) tests/e2e.sh $(FULL_IMAGE) $(OTELCOL)
 
 lint: ## yamllint + ansible-lint

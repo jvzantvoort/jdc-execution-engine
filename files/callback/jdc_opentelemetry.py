@@ -24,14 +24,33 @@ description:
     C(awx.workflow_job.name), C(awx.job_template.name), C(awx.job.launch_type) and C(flow.id).
   - While tracing is on, E(JDC_TRACEPARENT) holds the W3C traceparent of the playbook's root
     span in the controller, so tasks can pass it on with C(lookup('env', 'JDC_TRACEPARENT')).
+  - A run that ends before the end of the playbook (SIGTERM, SIGINT, a fatal error) still exports
+    the trace collected so far. The root span and tasks still running get status ERROR with the
+    reason. Only SIGKILL, which AWX uses to cancel a job or end it on timeout, leaves no time for
+    this. O(stream_spans), on by default for AWX jobs, covers that case.
 options:
+  interrupt_export_timeout:
+    type: float
+    default: 5
+    description:
+      - Seconds to wait for the export of an interrupted run's trace before the process exits.
+      - Keep it below the grace period between SIGTERM and SIGKILL (10s for podman/docker stop,
+        30s for Kubernetes).
+    env:
+      - name: ANSIBLE_OPENTELEMETRY_INTERRUPT_EXPORT_TIMEOUT
+    ini:
+      - section: callback_opentelemetry
+        key: interrupt_export_timeout
   stream_spans:
-    type: bool
-    default: false
+    type: str
+    default: auto
     description:
       - Export each task's span as soon as the task finishes on a host, instead of exporting the
         whole trace at the end of the run. A job that hangs, is cancelled or is killed then still
         leaves the spans of the tasks that finished.
+      - V(auto) streams under AWX (E(JOB_ID) and E(AWX_HOST) set), where cancelled and timed-out
+        jobs are killed with SIGKILL and would otherwise export nothing. Elsewhere it doesn't.
+      - A boolean (V(true), V(false), V(yes), V(no), ...) turns streaming on or off everywhere.
       - The playbook's root span is still exported at the end of the run, so until then the task
         spans point to a parent that has not arrived yet.
       - Spans are sent in the background in batches, every E(OTEL_BSP_SCHEDULE_DELAY) milliseconds
@@ -138,13 +157,17 @@ requirements:
   - opentelemetry-api, opentelemetry-sdk, opentelemetry-exporter-otlp (Python libraries)
 """
 
+import atexit
 import contextlib
 import functools
 import json
 import os
 import re
+import signal
+import threading
 from urllib.parse import quote
 
+from ansible.module_utils.parsing.convert_bool import boolean
 from ansible_collections.community.general.plugins.callback import opentelemetry as upstream
 from ansible_collections.community.general.plugins.callback.opentelemetry import (
     CallbackModule as OpenTelemetryCallback,
@@ -229,9 +252,35 @@ class PreallocatedIdGenerator(RandomIdGenerator):
 
 
 class JdcOpenTelemetrySource(OpenTelemetrySource):
-    """Upstream's span builder, with tracestate passed on along with traceparent."""
+    """Upstream's span builder, with tracestate passed on along with traceparent, and the
+    status of a run that was interrupted before the end of the playbook."""
 
     tracestate = None
+    interrupted = None  # why the run ended early, e.g. "interrupted by SIGTERM"
+
+    def generate_distributed_traces(self, otel_service_name, ansible_playbook, tasks_data, status, *args, **kwargs):
+        if self.interrupted:
+            status = upstream.Status(status_code=upstream.StatusCode.ERROR, description=self.interrupted)
+        return super().generate_distributed_traces(
+            otel_service_name, ansible_playbook, tasks_data, status, *args, **kwargs
+        )
+
+    def update_span_data(self, task_data, host_data, span, disable_logs, disable_attributes_in_logs):
+        # A task still running on a host when the run was interrupted has no result. Upstream
+        # would report it as a success, so describe it here: no args, no logs, status ERROR.
+        if not (self.interrupted and host_data.status == "started"):
+            return super().update_span_data(task_data, host_data, span, disable_logs, disable_attributes_in_logs)
+        message = f"task did not finish: {self.interrupted}"
+        span.set_status(upstream.Status(status_code=upstream.StatusCode.ERROR, description=message))
+        self.set_span_attributes(span, {
+            "ansible.task.module": task_data.action,
+            "ansible.task.message": message,
+            "ansible.task.name": f"[{host_data.name}] {upstream.mask_secrets(task_data.play)}: "
+                                 f"{upstream.mask_secrets(task_data.name)}",
+            "ansible.task.host.name": host_data.name,
+            "ansible.task.host.status": "interrupted",
+        })
+        span.end()
 
     def traceparent_context(self, traceparent):
         carrier = {}
@@ -255,6 +304,9 @@ class CallbackModule(OpenTelemetryCallback):
         self.extra_resource_attributes = {}
         self.stream_spans = False
         self.stream = None  # SpanStream while streaming task spans
+        self.finished = False  # the trace has been built (end of run, or interrupted)
+        self.controller_pid = None  # the process that may export an interrupted run's trace
+        self.interrupt_export_timeout = 5.0
 
     def set_options(self, task_keys=None, var_options=None, direct=None):
         super().set_options(task_keys=task_keys, var_options=var_options, direct=direct)
@@ -265,7 +317,11 @@ class CallbackModule(OpenTelemetryCallback):
             os.environ.pop(OUTBOUND_VAR, None)  # never hand out a context nobody exports
             return
         self.traceparent = self._checked_traceparent(self.traceparent, "TRACEPARENT")
-        self.stream_spans = bool(self.get_option("stream_spans"))
+        self.stream_spans = self._streaming_wanted()
+        try:
+            self.interrupt_export_timeout = max(0.0, float(self.get_option("interrupt_export_timeout")))
+        except (TypeError, ValueError):
+            self.interrupt_export_timeout = 5.0
 
     def _tracing_wanted(self):
         mode = str(self.get_option("enabled") or "auto").lower()
@@ -275,6 +331,18 @@ class CallbackModule(OpenTelemetryCallback):
             return True
         self._display.vvv(f"jdc_opentelemetry: tracing off (enabled={mode}, no OTLP endpoint set)")
         return False
+
+    def _streaming_wanted(self):
+        value = self.get_option("stream_spans")
+        if value is None or str(value).strip().lower() in ("", "auto"):
+            under_awx = bool(awx_resource_attributes())
+            self._display.vvv(f"jdc_opentelemetry: stream_spans=auto, {'' if under_awx else 'not '}an AWX job")
+            return under_awx
+        try:
+            return boolean(value, strict=True)
+        except TypeError:
+            self._display.warning(f"jdc_opentelemetry: invalid stream_spans {str(value)[:40]!r}, using auto")
+            return bool(awx_resource_attributes())
 
     def _checked_traceparent(self, value, source):
         """The normalized traceparent, or None (with a warning) when it is set but invalid."""
@@ -317,8 +385,11 @@ class CallbackModule(OpenTelemetryCallback):
         if self.stream_spans:
             try:
                 self.stream = SpanStream(self, trace_id, span_id, sampled)
+                self._display.vvv("jdc_opentelemetry: streaming task spans")
             except Exception as exc:
                 self._display.warning(f"jdc_opentelemetry: not streaming spans, exporting them at the end of the run: {exc}")
+
+        self._export_when_interrupted()
 
     @contextlib.contextmanager
     def resource_attributes_in_env(self):
@@ -367,7 +438,86 @@ class CallbackModule(OpenTelemetryCallback):
         super().v2_runner_on_unreachable(result)
         self._stream_result(result)
 
+    # Interrupted runs: upstream builds the trace only in v2_playbook_on_stats, which
+    # ansible-playbook skips when the run ends early. Then build it ourselves:
+    #  - SIGTERM/SIGINT: from a signal handler, before ansible's own handler (installed
+    #    by the TaskQueueManager) passes the signal on to the workers and ends the run.
+    #    SIGTERM then kills the process without running atexit, so it must happen here.
+    #  - Anything else that ends the process early (a fatal error): from atexit.
+    # SIGKILL (AWX cancel and job timeouts, via ansible-runner) can't be caught: there
+    # only streamed spans survive.
+
+    def _export_when_interrupted(self):
+        # Ansible forks its workers from this process, and they inherit these hooks:
+        # only the controller may export (a worker's exit runs threading's exit hooks).
+        self.controller_pid = os.getpid()
+        # The SDK needs concurrent.futures (Resource.create), which shuts down at exit
+        # before atexit handlers run. threading's exit hooks run before that, last
+        # registered first; fall back to atexit should that private hook ever go away.
+        at_exit = getattr(threading, "_register_atexit", atexit.register)
+        try:
+            at_exit(self._export_interrupted, "ansible-playbook exited before the end of the playbook")
+        except Exception as exc:
+            self._display.vvv(f"jdc_opentelemetry: no exit hook: {exc}")
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous = signal.getsignal(signum)
+                signal.signal(signum, functools.partial(self._on_signal, previous))
+            except (ValueError, OSError) as exc:  # not the main thread
+                self._display.vvv(f"jdc_opentelemetry: no {signum.name} handler: {exc}")
+
+    def _on_signal(self, previous, signum, frame):
+        # A second signal goes straight to the previous handler
+        signal.signal(signum, previous if previous is not None else signal.SIG_DFL)
+        if os.getpid() == self.controller_pid:
+            self._export_interrupted(f"interrupted by {signal.Signals(signum).name}", flush_finished=True)
+        if callable(previous):
+            previous(signum, frame)
+        elif previous != signal.SIG_IGN:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+    def _export_interrupted(self, reason, flush_finished=False):
+        """Build and export the trace so far, waiting at most interrupt_export_timeout seconds.
+
+        With flush_finished, a trace that was already built (a signal during or after the
+        end-of-run export) is flushed: SIGTERM skips the SDK's own flush at exit."""
+        if self.root_ids is None or (self.finished and not flush_finished) or os.getpid() != self.controller_pid:
+            return
+        build = not self.finished
+        self.finished = True
+        if build:
+            self.opentelemetry.interrupted = reason
+        errors = []
+
+        def export():
+            try:
+                if build:
+                    self.v2_playbook_on_stats(None)
+                provider = upstream.trace.get_tracer_provider()
+                if hasattr(provider, "force_flush"):
+                    provider.force_flush(int(self.interrupt_export_timeout * 1000))
+            except Exception as exc:
+                errors.append(exc)
+
+        # In a thread, so that a slow or unreachable collector can't hold up the exit,
+        # and nothing waits on a lock the interrupted main thread may hold. The thread
+        # doesn't display anything for the same reason; the main thread does.
+        worker = threading.Thread(target=export, name="jdc_opentelemetry-export", daemon=True)
+        try:
+            worker.start()
+            worker.join(self.interrupt_export_timeout)
+            if worker.is_alive():
+                errors.append(f"not done after {self.interrupt_export_timeout:g}s")
+            if errors:
+                self._display.warning(f"jdc_opentelemetry: could not export the trace of the interrupted run: {errors[0]}")
+            else:
+                self._display.vvv(f"jdc_opentelemetry: exported the trace so far ({reason})")
+        except Exception:  # tracing must never get in the way of the exit
+            pass
+
     def v2_playbook_on_stats(self, stats):
+        self.finished = True
         # The trace is built and exported here, at the end of the run (with
         # streaming: the root span and whatever wasn't streamed). For just that
         # call, add our resource attributes, and give upstream's TracerProvider
