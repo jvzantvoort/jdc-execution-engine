@@ -57,6 +57,8 @@ test: deps ## Smoke tests: spans produced, interrupted runs, trace context propa
 	$(RUN_TEST) -e ANSIBLE_OPENTELEMETRY_STORE_SPANS_IN_FILE=/tmp/spans.json -e ANSIBLE_OPENTELEMETRY_STREAM_SPANS=true \
 		$(FULL_IMAGE) sh -c 'ansible-playbook /runner/project/test.yml > /dev/null && \
 			python3.12 /runner/project/verify_spans.py /tmp/spans.json --no-parent --outbound /tmp/jdc_traceparent'
+	@echo "== streaming defaults: on for AWX jobs, off elsewhere, explicit setting wins"
+	$(RUN_TEST) $(FULL_IMAGE) sh /runner/project/stream_default.sh
 	@echo "== failed and interrupted runs (failing task, SIGTERM, SIGINT, fatal error) still export their trace"
 	$(RUN_TEST) $(FULL_IMAGE) sh /runner/project/interrupt.sh
 	@echo "== trace context propagation via ansible-runner: extra vars in, JDC_TRACEPARENT out"

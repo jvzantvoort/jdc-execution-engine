@@ -272,15 +272,20 @@ exports what it has so far (see the README, *When spans are exported*).
 
 AWX is different: when you cancel a job, or it hits its job timeout,
 ansible-runner sends **SIGKILL** to the playbook. Nothing can run after that,
-so a job that is cancelled, or hangs until its timeout, exports **nothing**.
-To export each task's span as soon as the task finishes on a host, set this
-next to the other `OTEL_*` variables:
+so without streaming a job that is cancelled, or hangs until its timeout,
+would export **nothing**. That's why AWX jobs **stream task spans by
+default**: each task's span is exported as soon as the task finishes on a
+host. The callback recognises an AWX job by the `JOB_ID` and `AWX_HOST`
+variables AWX sets.
+
+The last exported span then shows how far the job got. To turn streaming off,
+set this next to the other `OTEL_*` variables:
 
 ```json
-{"ANSIBLE_OPENTELEMETRY_STREAM_SPANS": "true"}
+{"ANSIBLE_OPENTELEMETRY_STREAM_SPANS": "false"}
 ```
 
-The last exported span then shows how far the job got. Things to know:
+Things to know:
 
 - The root span is still exported only at the end. For a killed job, the task
   spans are in the right trace but point to a missing parent, which trace
@@ -289,11 +294,16 @@ The last exported span then shows how far the job got. Things to know:
   default here). A SIGKILL loses at most the last batch.
 - If streaming fails, the callback logs a warning and exports the remaining
   spans at the end, as without streaming.
+- With an unreachable collector the job still succeeds, but the end of the
+  run waits for the export timeout (`OTEL_EXPORTER_OTLP_TIMEOUT`, 5s) once
+  more.
 
 ## Limitations
 
-- **End-of-run export** (unless streaming is on): jobs that AWX cancels or
-  ends on timeout (SIGKILL) leave no spans. Failed jobs are not affected. Launching with `--monitor` / `wait: true` still makes
+- **Killed jobs have no root span**: a job that AWX cancels or ends on
+  timeout (SIGKILL) leaves the spans of the tasks that finished, but no root
+  span and no span for the task that was running. With streaming turned off
+  it leaves no spans at all. Failed jobs are not affected. Launching with `--monitor` / `wait: true` still makes
   the stall visible from the caller's side.
 - **No workflow span:** workflow nodes are siblings under the caller's span.
   Group them with `awx.workflow_job.id`.
@@ -324,7 +334,7 @@ The last exported span then shows how far the job got. Things to know:
 | `OTEL_SERVICE_NAME` | env | `ansible` | `service.name` |
 | `OTEL_RESOURCE_ATTRIBUTES` | env | – | Extra resource attributes; win over the AWX ones |
 | `ANSIBLE_OPENTELEMETRY_ENABLED` | env | `auto` | `auto` / `true` / `false` |
-| `ANSIBLE_OPENTELEMETRY_STREAM_SPANS` | env | `false` | Export task spans as they finish |
+| `ANSIBLE_OPENTELEMETRY_STREAM_SPANS` | env | `auto` (on for AWX jobs) | Export task spans as they finish; `false` turns it off |
 | `ANSIBLE_OPENTELEMETRY_TRACEPARENT_VAR` | env | `traceparent` | Name of the inbound extra var |
 | `TRACEPARENT` | env | – | Parent context, if no extra var is given |
 | `traceparent` | extra var | – | Parent context from the caller |

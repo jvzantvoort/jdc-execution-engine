@@ -27,7 +27,7 @@ description:
   - A run that ends before the end of the playbook (SIGTERM, SIGINT, a fatal error) still exports
     the trace collected so far. The root span and tasks still running get status ERROR with the
     reason. Only SIGKILL, which AWX uses to cancel a job or end it on timeout, leaves no time for
-    this. Use O(stream_spans) for that case.
+    this. O(stream_spans), on by default for AWX jobs, covers that case.
 options:
   interrupt_export_timeout:
     type: float
@@ -42,12 +42,15 @@ options:
       - section: callback_opentelemetry
         key: interrupt_export_timeout
   stream_spans:
-    type: bool
-    default: false
+    type: str
+    default: auto
     description:
       - Export each task's span as soon as the task finishes on a host, instead of exporting the
         whole trace at the end of the run. A job that hangs, is cancelled or is killed then still
         leaves the spans of the tasks that finished.
+      - V(auto) streams under AWX (E(JOB_ID) and E(AWX_HOST) set), where cancelled and timed-out
+        jobs are killed with SIGKILL and would otherwise export nothing. Elsewhere it doesn't.
+      - A boolean (V(true), V(false), V(yes), V(no), ...) turns streaming on or off everywhere.
       - The playbook's root span is still exported at the end of the run, so until then the task
         spans point to a parent that has not arrived yet.
       - Spans are sent in the background in batches, every E(OTEL_BSP_SCHEDULE_DELAY) milliseconds
@@ -164,6 +167,7 @@ import signal
 import threading
 from urllib.parse import quote
 
+from ansible.module_utils.parsing.convert_bool import boolean
 from ansible_collections.community.general.plugins.callback import opentelemetry as upstream
 from ansible_collections.community.general.plugins.callback.opentelemetry import (
     CallbackModule as OpenTelemetryCallback,
@@ -313,7 +317,7 @@ class CallbackModule(OpenTelemetryCallback):
             os.environ.pop(OUTBOUND_VAR, None)  # never hand out a context nobody exports
             return
         self.traceparent = self._checked_traceparent(self.traceparent, "TRACEPARENT")
-        self.stream_spans = bool(self.get_option("stream_spans"))
+        self.stream_spans = self._streaming_wanted()
         try:
             self.interrupt_export_timeout = max(0.0, float(self.get_option("interrupt_export_timeout")))
         except (TypeError, ValueError):
@@ -327,6 +331,18 @@ class CallbackModule(OpenTelemetryCallback):
             return True
         self._display.vvv(f"jdc_opentelemetry: tracing off (enabled={mode}, no OTLP endpoint set)")
         return False
+
+    def _streaming_wanted(self):
+        value = self.get_option("stream_spans")
+        if value is None or str(value).strip().lower() in ("", "auto"):
+            under_awx = bool(awx_resource_attributes())
+            self._display.vvv(f"jdc_opentelemetry: stream_spans=auto, {'' if under_awx else 'not '}an AWX job")
+            return under_awx
+        try:
+            return boolean(value, strict=True)
+        except TypeError:
+            self._display.warning(f"jdc_opentelemetry: invalid stream_spans {str(value)[:40]!r}, using auto")
+            return bool(awx_resource_attributes())
 
     def _checked_traceparent(self, value, source):
         """The normalized traceparent, or None (with a warning) when it is set but invalid."""
@@ -369,6 +385,7 @@ class CallbackModule(OpenTelemetryCallback):
         if self.stream_spans:
             try:
                 self.stream = SpanStream(self, trace_id, span_id, sampled)
+                self._display.vvv("jdc_opentelemetry: streaming task spans")
             except Exception as exc:
                 self._display.warning(f"jdc_opentelemetry: not streaming spans, exporting them at the end of the run: {exc}")
 
