@@ -243,6 +243,9 @@ ansible-navigator run site.yml --senv OTEL_EXPORTER_OTLP_ENDPOINT=http://collect
 
 ### AWX / Ansible Automation Platform
 
+For a step-by-step guide to tracing AWX jobs and workflows end to end, see
+[docs/awx-tracing.md](docs/awx-tracing.md).
+
 Add the image as an Execution Environment and set the `OTEL_*` variables via
 *Settings → Job settings → Extra Environment Variables*, or via a custom
 credential type for the auth header.
@@ -437,6 +440,7 @@ CI runs all three on every build. Findings show up under the repo's
 ├── requirements.yml           # Ansible collections (exact versions)
 ├── requirements.txt           # Top-level Python packages
 ├── bindep.txt                 # System packages
+├── docs/awx-tracing.md        # Guide: OpenTelemetry for AWX jobs and workflows
 ├── files/
 │   ├── ansible.cfg            # /etc/ansible/ansible.cfg
 │   ├── constraints.txt        # Python lock file
